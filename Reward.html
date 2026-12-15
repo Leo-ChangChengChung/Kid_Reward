@@ -24,8 +24,20 @@
         h1 {
             font-size: 1.5rem;
             text-align: center;
-            margin-bottom: 16px;
+            margin-bottom: 4px;
             color: #0f172a;
+        }
+        .cloud-status {
+            text-align: center;
+            font-size: 0.8rem;
+            color: #64748b;
+            margin: 0 0 12px;
+        }
+        .cloud-status.is-ok {
+            color: #059669;
+        }
+        .cloud-status.is-bad {
+            color: #ef4444;
         }
         .tabs {
             display: flex;
@@ -459,6 +471,7 @@
 <body>
 
     <h1>🌟 獎勵小幫手</h1>
+    <p id="cloudStatus" class="cloud-status">正在跟雲端同步…</p>
     <div class="tabs" id="childTabs"></div>
 
     <div class="section">
@@ -548,7 +561,23 @@
         </div>
     </div>
 
-<script>
+<script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-app.js";
+    import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-firestore.js";
+
+    const firebaseConfig = {
+        apiKey: "AIzaSyDJon7mDNwhMLDXMjRzwYSGUMnfBEx_DjM",
+        authDomain: "kid-reward-3d4dd.firebaseapp.com",
+        projectId: "kid-reward-3d4dd",
+        storageBucket: "kid-reward-3d4dd.firebasestorage.app",
+        messagingSenderId: "729252024130",
+        appId: "1:729252024130:web:a3643cfe7e5f737bdf42db"
+    };
+
+    const firebaseApp = initializeApp(firebaseConfig);
+    const db = getFirestore(firebaseApp);
+    const dataDocRef = doc(db, "kidReward", "mainData");
+
     const STORAGE_KEY = 'kid_reward_v2';
     const DEFAULT_LOTTERY_MIN = 6;
     const DEFAULT_LOTTERY_MAX = 10;
@@ -648,9 +677,151 @@
         return child ? child.name : '';
     }
 
+    let cloudReady = false;
+    let pendingCloudSave = false;
+    let cloudWriteTimer = null;
+
+    function setCloudStatus(text, kind) {
+        const el = document.getElementById('cloudStatus');
+        if (!el) return;
+        el.textContent = text;
+        el.classList.toggle('is-ok', kind === 'ok');
+        el.classList.toggle('is-bad', kind === 'bad');
+    }
+
+    function cloneData(value) {
+        return JSON.parse(JSON.stringify(value));
+    }
+
+    function dataSignature(store) {
+        const normalized = ensureLotterySettings(cloneData(store || {}));
+        const children = {};
+        CHILDREN.forEach((child) => {
+            const item = (normalized.children && normalized.children[child.id]) || { minutes: 0, records: [] };
+            children[child.id] = {
+                minutes: Number(item.minutes) || 0,
+                records: (item.records || []).map((record) => ({
+                    id: record.id,
+                    name: record.name,
+                    delta: record.delta,
+                    date: record.date
+                }))
+            };
+        });
+        return JSON.stringify({
+            activeChild: normalized.activeChild,
+            children: children,
+            lotteryMin: normalized.lotteryMin,
+            lotteryMax: normalized.lotteryMax,
+            lotteryMode: normalized.lotteryMode
+        });
+    }
+
+    function mergeWithRemote(localStore, remoteStore) {
+        const merged = ensureLotterySettings(cloneData(remoteStore));
+        if (!merged.children) merged.children = {};
+        CHILDREN.forEach((child) => {
+            const localChild = (localStore.children && localStore.children[child.id]) || { minutes: 0, records: [] };
+            const remoteChild = merged.children[child.id] || { minutes: 0, records: [] };
+            const remoteIds = new Set((remoteChild.records || []).map((record) => record.id));
+            const extra = (localChild.records || []).filter((record) => record && !remoteIds.has(record.id));
+            if (extra.length > 0) {
+                remoteChild.records = extra.concat(remoteChild.records || []);
+                remoteChild.minutes = (Number(remoteChild.minutes) || 0) + extra.reduce((sum, record) => sum + (Number(record.delta) || 0), 0);
+            }
+            if (!Array.isArray(remoteChild.records)) remoteChild.records = [];
+            if (typeof remoteChild.minutes !== 'number') remoteChild.minutes = Number(remoteChild.minutes) || 0;
+            merged.children[child.id] = remoteChild;
+        });
+        if (!CHILDREN.some((child) => child.id === merged.activeChild)) {
+            merged.activeChild = localStore.activeChild || CHILDREN[0].id;
+        }
+        return merged;
+    }
+
+    function persistData() {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        queueCloudWrite();
+    }
+
+    function queueCloudWrite() {
+        if (!cloudReady) {
+            pendingCloudSave = true;
+            return;
+        }
+        pendingCloudSave = true;
+        clearTimeout(cloudWriteTimer);
+        cloudWriteTimer = setTimeout(writeCloud, 250);
+    }
+
+    function writeCloud() {
+        pendingCloudSave = false;
+        const payload = cloneData(data);
+        setDoc(dataDocRef, payload).then(() => {
+            setCloudStatus('已跟雲端同步', 'ok');
+        }).catch((error) => {
+            console.error('Firebase 儲存失敗:', error);
+            setCloudStatus('雲端連線失敗，目前只存在這台手機', 'bad');
+        });
+    }
+
     function saveData() {
+        persistData();
+        render();
+    }
+
+    function adoptCloudData(nextData) {
+        data = ensureLotterySettings(nextData);
         localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
         render();
+        const panel = document.getElementById('lotteryPanel');
+        if (!panel || panel.hidden || lotteryBusy) return;
+        if (data.lotteryMode === 'gift' && giftBoxValues.length === 0) prepareGiftBoxes();
+        if (data.lotteryMode === 'scratch' && scratchValue === null) prepareScratchCard();
+    }
+
+    function startCloudSync() {
+        setCloudStatus('正在跟雲端同步…', '');
+        const slowTimer = setTimeout(() => {
+            if (!cloudReady) {
+                setCloudStatus('雲端還沒連上。請建立 Firestore，規則允許讀寫', 'bad');
+            }
+        }, 8000);
+        onSnapshot(dataDocRef, (docSnap) => {
+            clearTimeout(slowTimer);
+            if (!cloudReady) {
+                cloudReady = true;
+                if (!docSnap.exists()) {
+                    writeCloud();
+                    return;
+                }
+                const merged = mergeWithRemote(data, docSnap.data());
+                const changed = dataSignature(merged) !== dataSignature(docSnap.data());
+                adoptCloudData(merged);
+                if (changed || pendingCloudSave) writeCloud();
+                else setCloudStatus('已跟雲端同步', 'ok');
+                return;
+            }
+            if (pendingCloudSave) {
+                writeCloud();
+                return;
+            }
+            if (!docSnap.exists()) {
+                writeCloud();
+                return;
+            }
+            if (dataSignature(docSnap.data()) === dataSignature(data)) {
+                setCloudStatus('已跟雲端同步', 'ok');
+                return;
+            }
+            adoptCloudData(docSnap.data());
+            setCloudStatus('已跟雲端同步', 'ok');
+        }, (error) => {
+            clearTimeout(slowTimer);
+            console.error('Firebase 連線發生錯誤:', error);
+            cloudReady = true;
+            setCloudStatus('雲端連線失敗，目前只存在這台手機', 'bad');
+        });
     }
 
     function formatDate() {
@@ -793,7 +964,7 @@
         data.lotteryMin = range.min;
         data.lotteryMax = range.max;
         syncLotteryInputs();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        persistData();
         if (data.lotteryMode === 'gift' && (rangeChanged || giftBoxValues.length === 0)) {
             prepareGiftBoxes();
         }
@@ -828,12 +999,12 @@
         if (mode !== 'raffle' && mode !== 'gift' && mode !== 'scratch') return;
         if (lotteryBusy) return;
         data.lotteryMode = mode;
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        persistData();
         syncLotteryModeUi();
         if (mode === 'gift') {
             if (!persistLotteryRangeFromInputs()) {
                 data.lotteryMode = 'raffle';
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+                persistData();
                 syncLotteryModeUi();
                 return;
             }
@@ -843,7 +1014,7 @@
         if (mode === 'scratch') {
             if (!persistLotteryRangeFromInputs()) {
                 data.lotteryMode = 'raffle';
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+                persistData();
                 syncLotteryModeUi();
                 return;
             }
@@ -1144,7 +1315,7 @@
         data.lotteryMin = range.min;
         data.lotteryMax = range.max;
         syncLotteryInputs();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        persistData();
         return true;
     }
 
@@ -1391,6 +1562,7 @@
     syncLotteryModeUi();
     setLotteryExpanded(false);
     render();
+    startCloudSync();
 </script>
 
 </body>
