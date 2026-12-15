@@ -648,8 +648,38 @@
         return child ? child.name : '';
     }
 
-    function saveData() {
+    // 雲端同步由下方 Firebase 模組設定；尚未連上時只存本機。
+    let cloudSave = null;
+
+    function cloudPayload() {
+        // activeChild 是各裝置自己的畫面狀態，不上傳。
+        const { activeChild, ...shared } = data;
+        return JSON.parse(JSON.stringify(shared));
+    }
+
+    function persistData() {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        if (cloudSave) cloudSave(cloudPayload());
+    }
+
+    function applyRemoteData(remote) {
+        if (!remote || !remote.children || !remote.children.mickey || !remote.children.john) return;
+        const prevMode = data.lotteryMode;
+        const prevMin = data.lotteryMin;
+        const prevMax = data.lotteryMax;
+        data = ensureLotterySettings({ ...remote, activeChild: data.activeChild });
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        render();
+        const lotteryChanged = prevMode !== data.lotteryMode || prevMin !== data.lotteryMin || prevMax !== data.lotteryMax;
+        const panelOpen = !document.getElementById('lotteryPanel').hidden;
+        if (lotteryChanged && panelOpen && !lotteryBusy) {
+            if (data.lotteryMode === 'gift') prepareGiftBoxes();
+            if (data.lotteryMode === 'scratch') prepareScratchCard();
+        }
+    }
+
+    function saveData() {
+        persistData();
         render();
     }
 
@@ -793,7 +823,7 @@
         data.lotteryMin = range.min;
         data.lotteryMax = range.max;
         syncLotteryInputs();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        persistData();
         if (data.lotteryMode === 'gift' && (rangeChanged || giftBoxValues.length === 0)) {
             prepareGiftBoxes();
         }
@@ -828,12 +858,12 @@
         if (mode !== 'raffle' && mode !== 'gift' && mode !== 'scratch') return;
         if (lotteryBusy) return;
         data.lotteryMode = mode;
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        persistData();
         syncLotteryModeUi();
         if (mode === 'gift') {
             if (!persistLotteryRangeFromInputs()) {
                 data.lotteryMode = 'raffle';
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+                persistData();
                 syncLotteryModeUi();
                 return;
             }
@@ -843,7 +873,7 @@
         if (mode === 'scratch') {
             if (!persistLotteryRangeFromInputs()) {
                 data.lotteryMode = 'raffle';
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+                persistData();
                 syncLotteryModeUi();
                 return;
             }
@@ -1144,7 +1174,7 @@
         data.lotteryMin = range.min;
         data.lotteryMax = range.max;
         syncLotteryInputs();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        persistData();
         return true;
     }
 
@@ -1391,6 +1421,47 @@
     syncLotteryModeUi();
     setLotteryExpanded(false);
     render();
+</script>
+
+<script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/12.9.0/firebase-app.js';
+    import { getFirestore, doc, setDoc, onSnapshot } from 'https://www.gstatic.com/firebasejs/12.9.0/firebase-firestore.js';
+
+    const firebaseConfig = {
+        apiKey: 'AIzaSyDJon7mDNwhMLDXMjRzwYSGUMnfBEx_DjM',
+        authDomain: 'kid-reward-3d4dd.firebaseapp.com',
+        projectId: 'kid-reward-3d4dd',
+        storageBucket: 'kid-reward-3d4dd.firebasestorage.app',
+        messagingSenderId: '729252024130',
+        appId: '1:729252024130:web:a3643cfe7e5f737bdf42db'
+    };
+
+    const db = getFirestore(initializeApp(firebaseConfig));
+    const dataDocRef = doc(db, 'kidReward', 'main');
+    let saveErrorShown = false;
+
+    cloudSave = (payload) => {
+        setDoc(dataDocRef, payload).catch((error) => {
+            console.error('Firebase 儲存失敗:', error);
+            if (!saveErrorShown) {
+                saveErrorShown = true;
+                alert('雲端儲存失敗，資料暫時只存在這台裝置。請檢查網路或 Firestore 規則。');
+            }
+        });
+    };
+
+    onSnapshot(dataDocRef, (snap) => {
+        if (!snap.exists()) {
+            // 雲端還沒有資料：把這台裝置現有的本機資料搬上去。
+            cloudSave(cloudPayload());
+            return;
+        }
+        // 自己剛寫入、還沒回到伺服器的變更不用再套一次。
+        if (snap.metadata.hasPendingWrites) return;
+        applyRemoteData(snap.data());
+    }, (error) => {
+        console.error('Firebase 連線錯誤:', error);
+    });
 </script>
 
 </body>
