@@ -519,6 +519,13 @@
         <div id="recordList"></div>
     </div>
 
+    <!-- 暫時性同步按鈕：同步完成後整段移除 -->
+    <div class="section" id="cloudSyncSection">
+        <h2>雲端同步（暫時）</h2>
+        <p style="font-size: 0.85rem; color: #64748b; margin: 0 0 10px;">在原本存有資料的手機按一次，把那支手機的資料上傳到雲端。</p>
+        <button type="button" class="btn-reset" id="cloudSyncBtn" style="width: 100%; padding: 10px;">用這台的資料覆蓋雲端</button>
+    </div>
+
     <div class="modal-backdrop" id="adjustModal" hidden>
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="adjustTitle">
             <h3 id="adjustTitle">手動調整</h3>
@@ -569,6 +576,12 @@
         { name: '表現不佳', delta: -5 },
         { name: '手動調整', manual: true }
     ];
+
+    // 暫時性同步用：改版前的本機資料備份一份，雲端資料覆蓋本機後仍可用按鈕上傳。
+    const LOCAL_BACKUP_KEY = 'kid_reward_v2_before_cloud';
+    if (localStorage.getItem(STORAGE_KEY) && !localStorage.getItem(LOCAL_BACKUP_KEY)) {
+        localStorage.setItem(LOCAL_BACKUP_KEY, localStorage.getItem(STORAGE_KEY));
+    }
 
     let data = loadData();
     let recordSeq = 0;
@@ -681,6 +694,32 @@
     function saveData() {
         persistData();
         render();
+    }
+
+    // 暫時性同步按鈕：用這台裝置改版前的資料覆蓋雲端。同步完成後連同按鈕一起移除。
+    function uploadLocalBackup() {
+        let backup = null;
+        try {
+            backup = JSON.parse(localStorage.getItem(LOCAL_BACKUP_KEY));
+        } catch (error) {
+            backup = null;
+        }
+        if (!backup || !backup.children || !backup.children.mickey || !backup.children.john) {
+            alert('這台裝置沒有改版前的本機資料可以上傳。');
+            return;
+        }
+        if (!cloudSave) {
+            alert('還沒連上雲端，請確認網路後重新整理再試。');
+            return;
+        }
+        const summary = CHILDREN.map(child => {
+            const item = backup.children[child.id];
+            return child.name + '：' + item.minutes + ' 分鐘、' + item.records.length + ' 筆紀錄';
+        }).join('\n');
+        if (!confirm('要用這台裝置原本的資料覆蓋雲端嗎？\n\n' + summary + '\n\n其他裝置的資料會被這份取代。')) return;
+        data = ensureLotterySettings({ ...backup, activeChild: data.activeChild });
+        saveData();
+        alert('已上傳到雲端，其他裝置重新整理後就會看到。');
     }
 
     function formatDate() {
@@ -1384,6 +1423,7 @@
     });
     document.getElementById('redeemBtn').addEventListener('click', redeem);
     document.getElementById('resetBtn').addEventListener('click', resetChild);
+    document.getElementById('cloudSyncBtn').addEventListener('click', uploadLocalBackup);
     document.getElementById('redeemInput').addEventListener('keydown', (event) => {
         if (event.key === 'Enter') redeem();
     });
